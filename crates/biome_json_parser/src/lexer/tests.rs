@@ -1,7 +1,7 @@
 #![cfg(test)]
 #![expect(unused_mut)]
 
-use super::{Lexer, TextSize};
+use super::{Lexer, TextSize, scan_json_string, scan_json_string_swar};
 use biome_json_syntax::JsonSyntaxKind::{self, EOF};
 use quickcheck_macros::quickcheck;
 use std::sync::mpsc::channel;
@@ -442,5 +442,137 @@ fn keywords() {
         );
 
         assert_eq!(lexer.next_token().expect("Expected EOF token").kind, EOF);
+    }
+}
+
+#[test]
+fn scan_json_string_matches_scalar_reference() {
+    fn ref_scan_json(bytes: &[u8], quote: u8) -> usize {
+        for (i, &b) in bytes.iter().enumerate() {
+            if b < 0x20 || b == quote || b == b'\\' {
+                return i;
+            }
+        }
+        bytes.len()
+    }
+
+    let mut buf = [b'a'; 80];
+    for len in 0..=buf.len() {
+        for quote in *b"\"'" {
+            for fill in [b'a', b' ', 0x7f, 0x80, 0xc3, 0xe2, 0xf0, 0xff] {
+                buf[..len].fill(fill);
+                let slice = &buf[..len];
+                let expected = ref_scan_json(slice, quote);
+                assert_eq!(scan_json_string(slice, quote), expected);
+                assert_eq!(scan_json_string_swar(slice, quote), expected);
+            }
+        }
+    }
+
+    let mut probe = [b'x'; 65];
+    for quote in *b"\"'" {
+        for pos in 0..probe.len() {
+            for byte in 0u8..=u8::MAX {
+                probe.fill(b'x');
+                probe[pos] = byte;
+                let expected = ref_scan_json(&probe, quote);
+                assert_eq!(
+                    scan_json_string(&probe, quote),
+                    expected,
+                    "quote={quote:#x} pos={pos} byte={byte:#x}"
+                );
+                assert_eq!(
+                    scan_json_string_swar(&probe, quote),
+                    expected,
+                    "swar quote={quote:#x} pos={pos} byte={byte:#x}"
+                );
+            }
+        }
+    }
+
+    // Multiple stop bytes in the same chunk must always return the earliest offset.
+    for align in 0..16 {
+        for first in [0usize, 1, 6, 7, 8, 14, 15, 16, 17, 31] {
+            for &b1 in &[0x00u8, 0x1f, b'"', b'\\'] {
+                for &b2 in &[0x00u8, 0x1f, b'"', b'\\'] {
+                    buf.fill(b'm');
+                    let p1 = align + first;
+                    let p2 = p1 + 1;
+                    if p2 < buf.len() {
+                        buf[p1] = b1;
+                        buf[p2] = b2;
+                        let slice = &buf[align..];
+                        let expected = ref_scan_json(slice, b'"');
+                        assert_eq!(scan_json_string(slice, b'"'), expected);
+                        assert_eq!(scan_json_string_swar(slice, b'"'), expected);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn long_json_strings_boundaries_and_errors() {
+    // Plain ASCII crossing 16-, 32-, and 64-byte boundaries
+    let ascii = format!("\"{}\"", "a".repeat(64));
+    assert_lex! {
+        ascii.as_str(),
+        JSON_STRING_LITERAL:66,
+        EOF:0
+    }
+
+    // Multi-byte UTF-8 including U+2028, U+2029, U+FEFF, and 4-byte scalar values
+    let utf8 = "\"prefix_0123456789abcdef_\u{65e5}\u{672c}\u{8a9e}_\u{1f600}_\u{2028}_\u{2029}_\u{feff}_tail\"";
+    assert_lex! {
+        utf8,
+        JSON_STRING_LITERAL:utf8.len() as u32,
+        EOF:0
+    }
+
+    // Valid escape after a long chunk
+    let escaped = "\"0123456789abcdefghijklmnop\\\"\\\\\\u0041_end_0123456789abcdef\"";
+    assert_lex! {
+        escaped,
+        JSON_STRING_LITERAL:escaped.len() as u32,
+        EOF:0
+    }
+
+    // Control characters after a long chunk must still produce ERROR_TOKEN and a single diagnostic
+    for ctrl in [0x00u8, 0x01, 0x09, 0x1f] {
+        let src = format!("\"0123456789abcdefghijklmnop{}\x07tail\"", ctrl as char);
+        let mut lexer = Lexer::from_str(&src);
+        let tok = lexer.next_token().expect("string token");
+        assert_eq!(tok.kind(), JsonSyntaxKind::ERROR_TOKEN);
+        assert_eq!(tok.range().len(), TextSize::from(src.len() as u32));
+        assert_eq!(lexer.next_token().expect("eof").kind(), EOF);
+        let diags = lexer.finish();
+        assert_eq!(diags.len(), 1, "expected single diagnostic for ctrl {ctrl:#x}");
+    }
+
+    // Unterminated strings at LF, CR, and EOF after a long chunk
+    let lf = "\"0123456789abcdefghijklmnop\n\"ok\"";
+    assert_lex! {
+        lf,
+        ERROR_TOKEN:27,
+        NEWLINE:1,
+        JSON_STRING_LITERAL:4,
+        EOF:0
+    }
+
+    let cr = "\"0123456789abcdefghijklmnop\r\"ok\"";
+    assert_lex! {
+        cr,
+        ERROR_TOKEN:27,
+        NEWLINE:1,
+        JSON_STRING_LITERAL:4,
+        EOF:0
+    }
+
+    let eof = "\"0123456789abcdefghijklmnop";
+    assert_lex! {
+        eof,
+        ERROR_TOKEN:27,
+        EOF:0
     }
 }

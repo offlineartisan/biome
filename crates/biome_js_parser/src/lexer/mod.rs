@@ -1027,15 +1027,56 @@ impl<'src> JsLexer<'src> {
         self.assert_current_char_boundary();
         let quote = unsafe { self.current_unchecked() };
         let start = self.position;
-        let mut valid = true;
 
         self.advance(1); // eats the start quote
-        while let Some(chr) = self.current_byte() {
+        let bytes = self.source.as_bytes().get(self.position..).unwrap_or(&[]);
+        if jsx_attribute {
+            let offset = scan_jsx_string(bytes, quote);
+            self.position += offset;
+            if offset < bytes.len() {
+                self.advance(1);
+                return true;
+            }
+            self.push_unterminated_str_eof_diagnostic(start);
+            return false;
+        }
+
+        let offset = scan_js_string(bytes, quote);
+        self.position += offset;
+        if bytes.get(offset) == Some(&quote) {
+            self.advance(1);
+            return true;
+        }
+
+        self.consume_str_literal_slow(start, quote)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn push_unterminated_str_eof_diagnostic(&mut self, start: usize) {
+        let unterminated =
+            ParseDiagnostic::new("unterminated string literal", self.position..self.position)
+                .with_detail(self.position..self.position, "input ends here")
+                .with_detail(start..start + 1, "string literal starts here");
+        self.push_diagnostic(unterminated);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn consume_str_literal_slow(&mut self, start: usize, quote: u8) -> bool {
+        let mut valid = true;
+        loop {
+            let bytes = self.source.as_bytes().get(self.position..).unwrap_or(&[]);
+            let offset = scan_js_string(bytes, quote);
+            self.position += offset;
+            let Some(&chr) = bytes.get(offset) else {
+                break;
+            };
             match chr {
-                b'\\' if !jsx_attribute => {
+                b'\\' => {
                     valid &= self.consume_escape_sequence();
                 }
-                b'\r' | b'\n' if !jsx_attribute => {
+                b'\r' | b'\n' => {
                     let unterminated =
                         ParseDiagnostic::new("unterminated string literal", start..self.position)
                             .with_detail(start..self.position, "")
@@ -1043,26 +1084,14 @@ impl<'src> JsLexer<'src> {
                     self.push_diagnostic(unterminated);
                     return false;
                 }
-                chr if chr == quote => {
+                _ => {
                     self.advance(1);
                     return valid;
-                }
-                chr => {
-                    if chr.is_ascii() {
-                        self.advance(1);
-                    } else {
-                        self.advance_char_unchecked();
-                    }
                 }
             }
         }
 
-        let unterminated =
-            ParseDiagnostic::new("unterminated string literal", self.position..self.position)
-                .with_detail(self.position..self.position, "input ends here")
-                .with_detail(start..start + 1, "string literal starts here");
-        self.push_diagnostic(unterminated);
-
+        self.push_unterminated_str_eof_diagnostic(start);
         false
     }
 
@@ -2206,6 +2235,167 @@ impl<'src> JsLexer<'src> {
 /// Check if a char is a JS linebreak
 fn is_linebreak(chr: char) -> bool {
     matches!(chr, '\n' | '\r' | '\u{2028}' | '\u{2029}')
+}
+
+/// Returns the byte offset of the first byte in `bytes` that equals `quote`,
+/// `b'\\'`, `b'\n'`, or `b'\r'`, or `bytes.len()` if none exists.
+///
+/// Every stop byte is strictly ASCII (`< 0x80`), so scanning a UTF-8 slice
+/// starting on a character boundary always stops on a character boundary.
+#[inline]
+fn scan_js_string(bytes: &[u8], quote: u8) -> usize {
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    {
+        use core::arch::x86_64::{
+            __m128i, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_or_si128,
+            _mm_set1_epi8,
+        };
+        let mut offset = 0;
+        let len = bytes.len();
+        // SAFETY: SSE2 is a baseline feature on x86_64. The loop guard ensures
+        // `offset <= len` and at least 16 readable bytes remain at `offset`.
+        unsafe {
+            let ptr = bytes.as_ptr();
+            let v_quote = _mm_set1_epi8(quote as i8);
+            let v_bsl = _mm_set1_epi8(b'\\' as i8);
+            let v_lf = _mm_set1_epi8(b'\n' as i8);
+            let v_cr = _mm_set1_epi8(b'\r' as i8);
+
+            while len - offset >= 16 {
+                let v = _mm_loadu_si128(ptr.add(offset).cast::<__m128i>());
+                let m0 = _mm_or_si128(_mm_cmpeq_epi8(v, v_quote), _mm_cmpeq_epi8(v, v_bsl));
+                let m1 = _mm_or_si128(_mm_cmpeq_epi8(v, v_lf), _mm_cmpeq_epi8(v, v_cr));
+                let mask = _mm_movemask_epi8(_mm_or_si128(m0, m1)) as u32;
+                if mask != 0 {
+                    return offset + mask.trailing_zeros() as usize;
+                }
+                offset += 16;
+            }
+        }
+
+        if let Some(tail) = bytes.get(offset..) {
+            for (i, &b) in tail.iter().enumerate() {
+                if b == quote || b == b'\\' || b == b'\n' || b == b'\r' {
+                    return offset + i;
+                }
+            }
+        }
+        len
+    }
+
+    #[cfg(not(all(target_arch = "x86_64", not(miri))))]
+    {
+        scan_js_string_swar(bytes, quote)
+    }
+}
+
+#[cfg(any(test, not(all(target_arch = "x86_64", not(miri)))))]
+#[inline]
+fn scan_js_string_swar(bytes: &[u8], quote: u8) -> usize {
+    const LO_01: u64 = 0x0101_0101_0101_0101;
+    const HI_80: u64 = 0x8080_8080_8080_8080;
+
+    let (chunks, tail) = bytes.as_chunks::<8>();
+    let q_splat = u64::from(quote) * LO_01;
+    let bsl_splat = u64::from(b'\\') * LO_01;
+    let lf_splat = u64::from(b'\n') * LO_01;
+    let cr_splat = u64::from(b'\r') * LO_01;
+
+    for (idx, &chunk) in chunks.iter().enumerate() {
+        let w = u64::from_le_bytes(chunk);
+        let xq = w ^ q_splat;
+        let xb = w ^ bsl_splat;
+        let xl = w ^ lf_splat;
+        let xr = w ^ cr_splat;
+        let hits = ((xq.wrapping_sub(LO_01) & !xq)
+            | (xb.wrapping_sub(LO_01) & !xb)
+            | (xl.wrapping_sub(LO_01) & !xl)
+            | (xr.wrapping_sub(LO_01) & !xr))
+            & HI_80;
+        if hits != 0 {
+            return idx * 8 + (hits.trailing_zeros() / 8) as usize;
+        }
+    }
+
+    let base = chunks.len() * 8;
+    for (offset, &b) in tail.iter().enumerate() {
+        if b == quote || b == b'\\' || b == b'\n' || b == b'\r' {
+            return base + offset;
+        }
+    }
+    bytes.len()
+}
+
+/// Returns the byte offset of the first byte in `bytes` that equals `quote`,
+/// or `bytes.len()` if none exists.
+///
+/// `quote` is ASCII (`"` or `'`), so scanning a UTF-8 slice starting on a
+/// character boundary always stops on a character boundary.
+#[inline]
+fn scan_jsx_string(bytes: &[u8], quote: u8) -> usize {
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    {
+        use core::arch::x86_64::{
+            __m128i, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_set1_epi8,
+        };
+        let mut offset = 0;
+        let len = bytes.len();
+        // SAFETY: SSE2 is a baseline feature on x86_64. The loop guard ensures
+        // `offset <= len` and at least 16 readable bytes remain at `offset`.
+        unsafe {
+            let ptr = bytes.as_ptr();
+            let v_quote = _mm_set1_epi8(quote as i8);
+            while len - offset >= 16 {
+                let v = _mm_loadu_si128(ptr.add(offset).cast::<__m128i>());
+                let mask = _mm_movemask_epi8(_mm_cmpeq_epi8(v, v_quote)) as u32;
+                if mask != 0 {
+                    return offset + mask.trailing_zeros() as usize;
+                }
+                offset += 16;
+            }
+        }
+
+        if let Some(tail) = bytes.get(offset..) {
+            for (i, &b) in tail.iter().enumerate() {
+                if b == quote {
+                    return offset + i;
+                }
+            }
+        }
+        len
+    }
+
+    #[cfg(not(all(target_arch = "x86_64", not(miri))))]
+    {
+        scan_jsx_string_swar(bytes, quote)
+    }
+}
+
+#[cfg(any(test, not(all(target_arch = "x86_64", not(miri)))))]
+#[inline]
+fn scan_jsx_string_swar(bytes: &[u8], quote: u8) -> usize {
+    const LO_01: u64 = 0x0101_0101_0101_0101;
+    const HI_80: u64 = 0x8080_8080_8080_8080;
+
+    let (chunks, tail) = bytes.as_chunks::<8>();
+    let q_splat = u64::from(quote) * LO_01;
+
+    for (idx, &chunk) in chunks.iter().enumerate() {
+        let w = u64::from_le_bytes(chunk);
+        let xq = w ^ q_splat;
+        let hits = xq.wrapping_sub(LO_01) & !xq & HI_80;
+        if hits != 0 {
+            return idx * 8 + (hits.trailing_zeros() / 8) as usize;
+        }
+    }
+
+    let base = chunks.len() * 8;
+    for (offset, &b) in tail.iter().enumerate() {
+        if b == quote {
+            return base + offset;
+        }
+    }
+    bytes.len()
 }
 
 /// Returns the keyword kind for `ident`, the UTF-8 text of an identifier, or `T![ident]` if it is

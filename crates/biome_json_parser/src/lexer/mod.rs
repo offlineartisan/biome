@@ -525,15 +525,44 @@ impl<'src> Lexer<'src> {
     fn lex_string_literal(&mut self, quote: u8) -> JsonSyntaxKind {
         // Handle invalid quotes
         self.assert_at_char_boundary();
-        let start = self.text_position();
+        let start = self.position;
 
         self.advance(1); // Skip over the quote
-        let mut state = match quote {
-            b'\'' => LexStringState::InvalidQuote,
-            _ => LexStringState::InString,
-        };
+        if quote == b'"' {
+            let bytes = self.source.as_bytes().get(self.position..).unwrap_or(&[]);
+            let offset = scan_json_string(bytes, b'"');
+            self.position += offset;
+            if bytes.get(offset) == Some(&b'"') {
+                self.advance(1);
+                return JSON_STRING_LITERAL;
+            }
+            return self.lex_string_literal_slow(quote, start, LexStringState::InString);
+        }
 
+        self.lex_string_literal_slow(quote, start, LexStringState::InvalidQuote)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn lex_string_literal_slow(
+        &mut self,
+        quote: u8,
+        start: usize,
+        mut state: LexStringState,
+    ) -> JsonSyntaxKind {
+        let start = TextSize::try_from(start).expect("Input to be smaller than 4 GB");
         while let Some(chr) = self.current_byte() {
+            let chr = if matches!(state, LexStringState::InString) {
+                let bytes = self.source.as_bytes().get(self.position..).unwrap_or(&[]);
+                let offset = scan_json_string(bytes, quote);
+                self.position += offset;
+                let Some(&stopped) = bytes.get(offset) else {
+                    break;
+                };
+                stopped
+            } else {
+                chr
+            };
             let dispatch = lookup_byte(chr);
 
             match dispatch {
@@ -943,4 +972,96 @@ impl KeywordMatcher {
             Self::None | Self::Null | Self::False | Self::True => Self::None,
         }
     }
+}
+
+/// Returns the byte offset of the first byte in `bytes` that is `< 0x20`,
+/// equals `quote`, or equals `b'\\'`, or `bytes.len()` if none exists.
+///
+/// Every stop byte is strictly ASCII (`< 0x80`), so scanning a UTF-8 slice
+/// starting on a character boundary always stops on a character boundary.
+#[inline]
+fn scan_json_string(bytes: &[u8], quote: u8) -> usize {
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    {
+        use core::arch::x86_64::{
+            __m128i, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_or_si128,
+            _mm_set1_epi8, _mm_setzero_si128, _mm_subs_epu8,
+        };
+        let mut offset = 0;
+        let len = bytes.len();
+        // SAFETY: SSE2 is a baseline feature on x86_64. The loop guard ensures
+        // `offset <= len` and at least 16 readable bytes remain at `offset`.
+        unsafe {
+            let ptr = bytes.as_ptr();
+            let v_quote = _mm_set1_epi8(quote as i8);
+            let v_bsl = _mm_set1_epi8(b'\\' as i8);
+            let v_1f = _mm_set1_epi8(0x1f);
+            let v_zero = _mm_setzero_si128();
+
+            while len - offset >= 16 {
+                let v = _mm_loadu_si128(ptr.add(offset).cast::<__m128i>());
+                // Unsigned `b < 0x20` holds iff `b.saturating_sub(0x1f) == 0`;
+                // UTF-8 bytes >= 0x80 stay >= 0x61 and never trigger.
+                let lt_ctrl = _mm_cmpeq_epi8(_mm_subs_epu8(v, v_1f), v_zero);
+                let eq_quote = _mm_cmpeq_epi8(v, v_quote);
+                let eq_bsl = _mm_cmpeq_epi8(v, v_bsl);
+                let mask =
+                    _mm_movemask_epi8(_mm_or_si128(lt_ctrl, _mm_or_si128(eq_quote, eq_bsl))) as u32;
+                if mask != 0 {
+                    return offset + mask.trailing_zeros() as usize;
+                }
+                offset += 16;
+            }
+        }
+
+        if let Some(tail) = bytes.get(offset..) {
+            for (i, &b) in tail.iter().enumerate() {
+                if b < 0x20 || b == quote || b == b'\\' {
+                    return offset + i;
+                }
+            }
+        }
+        len
+    }
+
+    #[cfg(not(all(target_arch = "x86_64", not(miri))))]
+    {
+        scan_json_string_swar(bytes, quote)
+    }
+}
+
+#[cfg(any(test, not(all(target_arch = "x86_64", not(miri)))))]
+#[inline]
+fn scan_json_string_swar(bytes: &[u8], quote: u8) -> usize {
+    const LO_01: u64 = 0x0101_0101_0101_0101;
+    const LO_20: u64 = 0x2020_2020_2020_2020;
+    const HI_80: u64 = 0x8080_8080_8080_8080;
+
+    let (chunks, tail) = bytes.as_chunks::<8>();
+    let q_splat = u64::from(quote) * LO_01;
+    let bsl_splat = u64::from(b'\\') * LO_01;
+
+    for (idx, &chunk) in chunks.iter().enumerate() {
+        let w = u64::from_le_bytes(chunk);
+        // For each byte b, `(b - 0x20) & !b & 0x80` has bit 7 set iff b < 0x20.
+        // Lower-index matches may borrow into higher bytes, but the lowest set bit
+        // in `hits` still identifies the first matching byte in the chunk.
+        let lt_ctrl = w.wrapping_sub(LO_20) & !w & HI_80;
+        let xq = w ^ q_splat;
+        let eq_quote = xq.wrapping_sub(LO_01) & !xq & HI_80;
+        let xb = w ^ bsl_splat;
+        let eq_bsl = xb.wrapping_sub(LO_01) & !xb & HI_80;
+        let hits = lt_ctrl | eq_quote | eq_bsl;
+        if hits != 0 {
+            return idx * 8 + (hits.trailing_zeros() / 8) as usize;
+        }
+    }
+
+    let base = chunks.len() * 8;
+    for (offset, &b) in tail.iter().enumerate() {
+        if b < 0x20 || b == quote || b == b'\\' {
+            return base + offset;
+        }
+    }
+    bytes.len()
 }
