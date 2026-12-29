@@ -1,7 +1,10 @@
 #![cfg(test)]
 #![expect(unused_mut, unused_variables)]
 
-use super::{JsLexContext, JsLexer, JsReLexContext, TextRange, TextSize};
+use super::{
+    JsLexContext, JsLexer, JsReLexContext, TextRange, TextSize, scan_js_string,
+    scan_js_string_swar, scan_jsx_string, scan_jsx_string_swar,
+};
 use crate::span::Span;
 use crate::{JsParserOptions, parse};
 use biome_js_syntax::JsSyntaxKind::{self, EOF, ERROR_TOKEN};
@@ -1598,4 +1601,178 @@ fn unterminated_regex_error() {
         regex_token, ERROR_TOKEN,
         "Unterminated regex should return ERROR_TOKEN"
     );
+}
+
+#[test]
+fn scan_js_and_jsx_string_matches_scalar_reference() {
+    fn ref_scan_js(bytes: &[u8], quote: u8) -> usize {
+        for (i, &b) in bytes.iter().enumerate() {
+            if b == quote || b == b'\\' || b == b'\n' || b == b'\r' {
+                return i;
+            }
+        }
+        bytes.len()
+    }
+
+    fn ref_scan_jsx(bytes: &[u8], quote: u8) -> usize {
+        for (i, &b) in bytes.iter().enumerate() {
+            if b == quote {
+                return i;
+            }
+        }
+        bytes.len()
+    }
+
+    let mut buf = [b'a'; 80];
+    for len in 0..=buf.len() {
+        for quote in *b"\"'" {
+            for fill in [b'a', 0x00, 0x09, 0x1f, 0x7f, 0x80, 0xc3, 0xf0, 0xff] {
+                buf[..len].fill(fill);
+                let slice = &buf[..len];
+                let exp_js = ref_scan_js(slice, quote);
+                assert_eq!(scan_js_string(slice, quote), exp_js);
+                assert_eq!(scan_js_string_swar(slice, quote), exp_js);
+                let exp_jsx = ref_scan_jsx(slice, quote);
+                assert_eq!(scan_jsx_string(slice, quote), exp_jsx);
+                assert_eq!(scan_jsx_string_swar(slice, quote), exp_jsx);
+            }
+        }
+    }
+
+    let mut probe = [b'x'; 65];
+    for quote in *b"\"'" {
+        for pos in 0..probe.len() {
+            for byte in 0u8..=u8::MAX {
+                probe.fill(b'x');
+                probe[pos] = byte;
+                let exp_js = ref_scan_js(&probe, quote);
+                assert_eq!(
+                    scan_js_string(&probe, quote),
+                    exp_js,
+                    "js quote={quote:#x} pos={pos} byte={byte:#x}"
+                );
+                assert_eq!(
+                    scan_js_string_swar(&probe, quote),
+                    exp_js,
+                    "js swar quote={quote:#x} pos={pos} byte={byte:#x}"
+                );
+                let exp_jsx = ref_scan_jsx(&probe, quote);
+                assert_eq!(
+                    scan_jsx_string(&probe, quote),
+                    exp_jsx,
+                    "jsx quote={quote:#x} pos={pos} byte={byte:#x}"
+                );
+                assert_eq!(
+                    scan_jsx_string_swar(&probe, quote),
+                    exp_jsx,
+                    "jsx swar quote={quote:#x} pos={pos} byte={byte:#x}"
+                );
+            }
+        }
+    }
+
+    // Multiple stop bytes in the same chunk must return the earliest offset.
+    for align in 0..16 {
+        for first in [0usize, 1, 6, 7, 8, 14, 15, 16, 17, 31] {
+            for &b1 in b"\"\\\n\r" {
+                for &b2 in b"\"\\\n\r" {
+                    buf.fill(b'm');
+                    let p1 = align + first;
+                    let p2 = p1 + 1;
+                    if p2 < buf.len() {
+                        buf[p1] = b1;
+                        buf[p2] = b2;
+                        let slice = &buf[align..];
+                        let exp_js = ref_scan_js(slice, b'"');
+                        assert_eq!(scan_js_string(slice, b'"'), exp_js);
+                        assert_eq!(scan_js_string_swar(slice, b'"'), exp_js);
+                        let exp_jsx = ref_scan_jsx(slice, b'"');
+                        assert_eq!(scan_jsx_string(slice, b'"'), exp_jsx);
+                        assert_eq!(scan_jsx_string_swar(slice, b'"'), exp_jsx);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn long_js_and_jsx_strings() {
+    // Plain ASCII crossing 16/32/64-byte boundaries in both quote styles
+    let dq = format!("\"{}\"", "a".repeat(64));
+    assert_lex! {
+        dq.as_str(),
+        JS_STRING_LITERAL:66
+    }
+
+    let sq = format!("'{}'", "b".repeat(64));
+    assert_lex! {
+        sq.as_str(),
+        JS_STRING_LITERAL:66
+    }
+
+    // Control chars other than CR/LF and multi-byte UTF-8 are valid in JS strings
+    let ctrl_and_utf8 = "\"0123456789abcdef\x00\x09\x1f_\u{65e5}\u{672c}\u{8a9e}_\u{1f600}_\u{2028}_\u{2029}_tail\"";
+    assert_lex! {
+        ctrl_and_utf8,
+        JS_STRING_LITERAL:ctrl_and_utf8.len() as u32
+    }
+
+    // Escapes and line continuations after long prefix
+    let cont = "\"0123456789abcdefghijklmnop\\\ncontinued\\\r\nmore\\n\\\"end\"";
+    assert_lex! {
+        cont,
+        JS_STRING_LITERAL:cont.len() as u32
+    }
+
+    // Unterminated JS strings at LF, CR, and EOF after long prefix
+    let lf = "\"0123456789abcdefghijklmnop\n1";
+    assert_lex! {
+        lf,
+        ERROR_TOKEN:27,
+        NEWLINE:1,
+        JS_NUMBER_LITERAL:1
+    }
+
+    let cr = "'0123456789abcdefghijklmnop\r1";
+    assert_lex! {
+        cr,
+        ERROR_TOKEN:27,
+        NEWLINE:1,
+        JS_NUMBER_LITERAL:1
+    }
+
+    let eof = "\"0123456789abcdefghijklmnop";
+    assert_lex! {
+        eof,
+        ERROR_TOKEN:27
+    }
+
+    // JSX attribute strings allow raw newlines, backslashes, opposite quotes, and UTF-8
+    let jsx_src =
+        "\"0123456789abcdef\nline2\\with\\slashes\r\n'single'\u{65e5}\u{672c}\u{8a9e}\u{1f600}\"";
+    let mut lexer = JsLexer::from_str(jsx_src);
+    assert_eq!(
+        lexer.next_token(JsLexContext::JsxAttributeValue { astro: false }),
+        JsSyntaxKind::JSX_STRING_LITERAL
+    );
+    assert_eq!(
+        lexer.current_range(),
+        TextRange::at(TextSize::from(0), TextSize::from(jsx_src.len() as u32))
+    );
+    assert_eq!(lexer.next_token(JsLexContext::Regular), EOF);
+    assert!(lexer.finish().is_empty());
+
+    // Unterminated JSX attribute string at EOF reports a diagnostic and ERROR_TOKEN
+    let jsx_eof = "\"0123456789abcdefghijklmnop\nstill_open";
+    let mut lexer = JsLexer::from_str(jsx_eof);
+    assert_eq!(
+        lexer.next_token(JsLexContext::JsxAttributeValue { astro: false }),
+        ERROR_TOKEN
+    );
+    assert_eq!(
+        lexer.current_range(),
+        TextRange::at(TextSize::from(0), TextSize::from(jsx_eof.len() as u32))
+    );
+    assert_eq!(lexer.finish().len(), 1);
 }
